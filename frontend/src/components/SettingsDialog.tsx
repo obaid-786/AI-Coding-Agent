@@ -142,12 +142,14 @@ function SlotEditor({ slot, title, desc }: { slot: Slot; title: string; desc: st
             </button>
           </div>
           <datalist id={listId}>
+            <option value="auto">Auto: best available model</option>
             {state?.models.map((m) => (
               <option key={m.id} value={m.id}>{m.name !== m.id ? m.name : ''}</option>
             ))}
           </datalist>
         </div>
       </div>
+      {config?.model === 'auto' && <p className="mt-2 text-xs text-indigo-700 dark:text-indigo-300">Auto uses the best {provider === 'gemini' ? (slot === 'smart' ? 'Pro' : 'Flash') : 'largest'} model in this provider's list. If it is busy or rate limited, the next best is used, and the best is tried again after a short pause.</p>}
       {state?.error && <p className="mt-2 text-xs text-red-600 dark:text-red-400">{state.error}</p>}
       {!hasKey && <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">Add a {providerLabel(provider)} key in the API keys tab to see its models.</p>}
       {provider === 'groq' && <p className="mt-2 text-xs text-zinc-500">Groq's free plan has a low tokens-per-minute limit. Keep the context budget small (Agent tab), or use Gemini for long tasks.</p>}
@@ -177,9 +179,17 @@ function SlotEditor({ slot, title, desc }: { slot: Slot; title: string; desc: st
 }
 
 function ModelsTab() {
-  const { fast, smart } = useSettings((s) => s.settings)
+  const { fast, smart, autoSwitch } = useSettings((s) => s.settings)
+  const update = useSettings((s) => s.update)
   return (
     <div className="space-y-4">
+      <label className="flex items-start gap-2 text-sm">
+        <input type="checkbox" className="mt-0.5 size-4 accent-indigo-600" checked={autoSwitch} onChange={(e) => void update({ autoSwitch: e.target.checked })} />
+        <span>
+          <b>Switch automatically when a model is busy</b>
+          <span className="block text-xs text-zinc-500">If a model is overloaded or rate limited, the next best model from the same provider is used, then models from your other providers. A model that failed is skipped for a short time and then tried again, so you return to the best one by itself.</span>
+        </span>
+      </label>
       <p className="text-xs text-zinc-500">Pick one model for quick work and one for hard work. With <b>Auto</b>, simple rules choose per request. If you set up only one, it is used for both.</p>
       <SlotEditor slot="fast" title="FAST model" desc="Chat, summaries, small edits. Choose something quick and cheap." />
       <SlotEditor slot="smart" title="SMART model" desc="Plans, multi-file changes and debugging. Choose your strongest model." />

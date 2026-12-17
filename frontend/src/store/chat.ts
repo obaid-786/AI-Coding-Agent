@@ -3,6 +3,7 @@ import { ApiError, streamChat, type ChatResult } from '../lib/api'
 import { buildContext, resolveMentions } from '../lib/agent/context'
 import { runAgentLoop, type LoopDeps, type ModelRef } from '../lib/agent/loop'
 import { autoFixPrompt, SUMMARY_PROMPT } from '../lib/agent/prompts'
+import { AUTO_MODEL, buildChain, classifyFailure, coolDown, isCooling, pickAuto, type Candidate } from '../lib/agent/fallback'
 import { chooseSlot, resolveSlot, useNativeTools } from '../lib/agent/router'
 import { heuristicSummary, renderTurns, turnsFromMessages, type Turn } from '../lib/agent/turns'
 import type { CommandResult, ToolEnv } from '../lib/agent/tools'
@@ -14,6 +15,7 @@ import {
   uid,
   type ChatRecord,
   type Msg,
+  type ModelInfo,
   type MsgMeta,
   type ProviderId,
   type Slot,
@@ -23,7 +25,7 @@ import { bootRuntime, execCommand, fileExistsInRuntime, runtimeReady, runtimeSup
 import { useBackend } from './backend'
 import { useModels } from './models'
 import { useProject } from './project'
-import { useSettings } from './settings'
+import { configuredProviders, useSettings } from './settings'
 import { useUi } from './ui'
 import { useUsage } from './usage'
 
@@ -52,6 +54,8 @@ interface ChatState {
 
 let abort: AbortController | null = null
 const forcedText = new Set<string>()
+let lastUsedKey: string | null = null
+let lastUsedFallback = false
 
 const modelKey = (ref: { provider: string; model: string }) => `${ref.provider}:${ref.model}`
 
@@ -133,6 +137,27 @@ export const useChat = create<ChatState>((set, get) => {
     },
   })
 
+  /** Tells the user once when the answering model changes, and when the preferred one is back. */
+  const noteModelUsed = (preferred: Candidate, used: Candidate) => {
+    const usedKey = `${used.provider}:${used.model}`
+    const fallback = used.provider !== preferred.provider || used.model !== preferred.model
+    if (fallback && lastUsedKey !== usedKey) {
+      useUi.getState().toast(`${preferred.model} is busy or limited right now. Using ${used.model} instead. The best model is tried again automatically.`, 'info')
+    } else if (!fallback && lastUsedFallback) {
+      useUi.getState().toast(`Back on ${preferred.model}.`, 'success')
+    }
+    lastUsedKey = usedKey
+    lastUsedFallback = fallback
+  }
+
+  /** Loads the model list for every slot set to "auto", so the best model can be chosen. */
+  const preloadAuto = async () => {
+    const { settings } = useSettings.getState()
+    const providers = new Set<ProviderId>()
+    for (const c of [settings.fast, settings.smart]) if (c?.model === AUTO_MODEL) providers.add(c.provider)
+    for (const p of providers) await useModels.getState().load(p)
+  }
+
   const ensureBackend = async () => {
     await useBackend.getState().ensureReady()
   }
@@ -145,37 +170,101 @@ export const useChat = create<ChatState>((set, get) => {
         const { settings } = useSettings.getState()
         const r = resolveSlot(settings, slot)
         if (!r) return null
-        const info = useModels.getState().info(r.config.provider, r.config.model)
-        const key = modelKey(r.config)
+        let model = r.config.model
+        if (model === AUTO_MODEL) {
+          // "auto" means the best model that is not cooling down right now, so a busy model is
+          // skipped and the best one is used again as soon as it recovers.
+          const list = useModels.getState().byProvider[r.config.provider]?.models
+          const best = list?.length ? pickAuto(r.config.provider, list, r.slot) : null
+          if (!best) return null
+          model = best
+        }
+        const info = useModels.getState().info(r.config.provider, model)
+        const key = modelKey({ provider: r.config.provider, model })
         const native = !textOnly && !forcedText.has(key) && useNativeTools(r.config.toolMode, info)
-        return { slot: r.slot, provider: r.config.provider, model: r.config.model, native }
+        return { slot: r.slot, provider: r.config.provider, model, native }
       },
       forceText: (ref) => forcedText.add(modelKey(ref)),
       callModel: async (req): Promise<ChatResult> => {
         const { settings } = useSettings.getState()
-        const provider = req.ref.provider as ProviderId
-        const key = settings.keys[provider]?.trim()
-        if (!key) throw new ApiError('auth', `No API key for ${provider}. Add one in Settings.`)
+        const preferred: Candidate = { provider: req.ref.provider as ProviderId, model: req.ref.model }
+        if (!settings.keys[preferred.provider]?.trim()) {
+          throw new ApiError('auth', `No API key for ${preferred.provider}. Add one in Settings.`)
+        }
         await ensureBackend()
-        set({ status: `Thinking (${req.ref.slot.toUpperCase()}: ${req.ref.model})` })
-        const result = await streamChat({
-          provider,
-          apiKey: key,
-          model: req.ref.model,
-          messages: req.messages,
-          tools: req.tools,
-          temperature: 0.2,
-          signal: req.signal,
-          onText: (d) => {
-            req.onText(d)
-            if (currentId) queueText(currentId, d)
-          },
-        })
-        const input = result.usage?.input ?? estimateTokens(JSON.stringify(req.messages))
-        const output = result.usage?.output ?? estimateTokens(result.text + JSON.stringify(result.toolCalls))
-        useUsage.getState().record(provider, input, output)
-        useUi.getState().setLastSlot(req.ref.slot)
-        return { ...result, usage: { input, output } }
+
+        let emitted = false
+        let chain: Candidate[] = [preferred]
+        let expanded = false
+        let firstError: unknown
+        let retriedAlone = false
+        const expand = async () => {
+          expanded = true
+          const providers = configuredProviders(settings)
+          await Promise.all(providers.map((p) => useModels.getState().load(p).catch(() => [] as ModelInfo[])))
+          const lists: Partial<Record<ProviderId, ModelInfo[]>> = {}
+          for (const p of providers) lists[p] = useModels.getState().byProvider[p]?.models ?? []
+          chain = buildChain({ preferred, slot: req.ref.slot, lists, providers, needTools: !!req.tools?.length, allowSwitch: settings.autoSwitch })
+        }
+
+        for (let i = 0; i < chain.length; i++) {
+          const cand = chain[i]
+          if (i === 0 && settings.autoSwitch && isCooling(cand)) {
+            // The preferred model failed recently: go straight to the backups.
+            if (!expanded) await expand()
+            if (chain.length > 1) continue
+          }
+          if (i > 0 && isCooling(cand)) continue
+          const key = settings.keys[cand.provider]?.trim()
+          if (!key) continue
+          set({ status: `Thinking (${req.ref.slot.toUpperCase()}: ${cand.model})` })
+          try {
+            const result = await streamChat({
+              provider: cand.provider,
+              apiKey: key,
+              model: cand.model,
+              messages: req.messages,
+              tools: req.tools,
+              temperature: 0.2,
+              signal: req.signal,
+              onText: (d) => {
+                emitted = true
+                req.onText(d)
+                if (currentId) queueText(currentId, d)
+              },
+            })
+            noteModelUsed(preferred, cand)
+            if (currentId && (cand.model !== req.ref.model || cand.provider !== req.ref.provider)) {
+              patchMsg(currentId, (m) => ({ meta: { ...m.meta, model: cand.model, provider: cand.provider } }))
+            }
+            const input = result.usage?.input ?? estimateTokens(JSON.stringify(req.messages))
+            const output = result.usage?.output ?? estimateTokens(result.text + JSON.stringify(result.toolCalls))
+            useUsage.getState().record(cand.provider, input, output)
+            useUi.getState().setLastSlot(req.ref.slot)
+            return { ...result, usage: { input, output } }
+          } catch (e) {
+            if (e instanceof DOMException && e.name === 'AbortError') throw e
+            firstError ??= e
+            const f = classifyFailure(e)
+            // Text already shown cannot be taken back, so a half-finished answer is not retried elsewhere.
+            if (emitted) throw e
+            if (i === 0 && (!f.switchModel || !settings.autoSwitch)) throw e
+            if (f.switchModel) coolDown(cand, f.cooldownMs)
+            else if (i > 0) coolDown(cand, 30 * 60_000)
+            if (!expanded) await expand()
+            // With nothing else to try, a short overload gets one more attempt before giving up.
+            if (chain.length === 1 && !retriedAlone && e instanceof ApiError && e.code === 'upstream') {
+              retriedAlone = true
+              await new Promise<void>((resolve, reject) => {
+                const t = setTimeout(resolve, 3000)
+                req.signal.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')) }, { once: true })
+              })
+              coolDown(cand, 0)
+              i--
+            }
+          }
+        }
+        throw firstError ?? new ApiError('upstream', 'No model is available right now. Try again in a moment.')
       },
       tools: makeToolEnv(),
       hooks: {
@@ -324,6 +413,7 @@ export const useChat = create<ChatState>((set, get) => {
     let result
     let failedProvider: ProviderId | undefined
     try {
+      await preloadAuto()
       result = await runAgentLoop(
         {
           mode: opts.mode,

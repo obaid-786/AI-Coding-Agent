@@ -34,6 +34,8 @@ export interface Settings {
   smart: SlotConfig | null
   lastModel: Partial<Record<ProviderId, string>>
   contextBudget: number
+  /** Move to another model when the chosen one is busy or rate limited. */
+  autoSwitch: boolean
   autoFix: boolean
   checkCommand: string
   theme: ThemePref

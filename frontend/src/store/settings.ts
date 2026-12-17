@@ -8,6 +8,7 @@ export const DEFAULT_SETTINGS: Settings = {
   smart: null,
   lastModel: {},
   contextBudget: 6000,
+  autoSwitch: true,
   autoFix: true,
   checkCommand: '',
   theme: 'system',
